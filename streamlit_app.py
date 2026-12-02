@@ -318,60 +318,60 @@ def scan_synthetic(symbol, spot, expiry, dte, calls, puts, cfg, results):
 
 def scan_stock_butterfly(symbol, spot, expiry, dte, calls, puts, cfg, results):
     """Farfalla su azioni: 100 azioni + put comprata (K basso) + 2 call vendute (K centrale)
-    + call comprata (K alto), ali simmetriche. Payoff a "tenda": perdita limitata su entrambi i lati,
-    massimo profitto se il titolo chiude sullo strike centrale."""
+    + call comprata (K alto), ali simmetriche. Payoff a "tenda".
+    Valuta tutte le combinazioni (centro e ampiezza ali nei range impostati) e tiene la migliore,
+    cioe' quella con il guadagno minimo piu' alto a scadenza (rispetto al capitale netto)."""
     if not calls or not puts:
         return
-    target_center = spot * (1 + cfg["sb_center_offset_pct"])
-    target_width = spot * cfg["sb_wing_pct"]
+    c_lo, c_hi = spot * (1 + cfg["sb_center_min_pct"]), spot * (1 + cfg["sb_center_max_pct"])
+    w_lo, w_hi = spot * cfg["sb_wing_min_pct"], spot * cfg["sb_wing_max_pct"]
     call_by_strike = {round(q["strike"], 2): q for q in calls}
-    put_by_strike = {round(q["strike"], 2): q for q in puts}
-
-    best = None
-    for mid_q in sorted(calls, key=lambda q: abs(q["strike"] - target_center))[:3]:
-        k_mid = round(mid_q["strike"], 2)
-        for k_low, put_q in put_by_strike.items():
-            if k_low >= k_mid:
-                continue
-            w = round(k_mid - k_low, 2)
-            call_hi = call_by_strike.get(round(k_mid + w, 2))
-            if not call_hi:
-                continue
-            score = abs(w - target_width) + abs(k_mid - target_center)
-            if best is None or score < best[0]:
-                best = (score, mid_q, put_q, call_hi, k_low, k_mid, round(k_mid + w, 2))
-    if best is None:
-        return
-    _, mid_q, put_q, call_hi, k_low, k_mid, k_high = best
-
-    # prezzi mid (come OptionStrat) e prezzi prudenziali (vendo al bid, compro all'ask)
-    credit = 2 * mid_q["mid"] - call_hi["mid"] - put_q["mid"]
     sell = lambda q: q["bid"] if q["bid"] > 0 else q["mid"]
     buy = lambda q: q["ask"] if q["ask"] > 0 else q["mid"]
-    credit_real = 2 * sell(mid_q) - buy(call_hi) - buy(put_q)
 
-    floor_low = k_low - spot + credit
-    floor_high = 2 * k_mid - k_high - spot + credit
-    peak = k_mid - spot + credit
-    if peak <= 0:
+    best = None
+    for mid_q in calls:
+        k_mid = round(mid_q["strike"], 2)
+        if not (c_lo <= k_mid <= c_hi):
+            continue
+        for put_q in puts:
+            k_low = round(put_q["strike"], 2)
+            w = round(k_mid - k_low, 2)
+            if w <= 0 or not (w_lo <= w <= w_hi):
+                continue
+            k_high = round(k_mid + w, 2)
+            call_hi = call_by_strike.get(k_high)
+            if not call_hi:
+                continue
+            credit = 2 * mid_q["mid"] - call_hi["mid"] - put_q["mid"]
+            capital = (spot - credit) * 100
+            peak = k_mid - spot + credit
+            if capital <= 0 or peak <= 0:
+                continue
+            floor = k_low - spot + credit            # simmetrico: uguale sotto K basso e sopra K alto
+            floor_frac = floor * 100 / capital
+            key = (floor_frac, peak * 100 / capital)
+            if best is None or key > best[0]:
+                best = (key, mid_q, put_q, call_hi, k_low, k_mid, k_high, credit, capital, peak, floor)
+    if best is None:
         return
-    loss = max(0.0, -min(floor_low, floor_high))
-    shift = credit_real - credit
-    loss_real = max(0.0, -min(floor_low + shift, floor_high + shift))
-    profit_real = peak + shift
+    _, mid_q, put_q, call_hi, k_low, k_mid, k_high, credit, capital, peak, floor = best
 
-    capital = (spot - credit) * 100
-    if capital <= 0:
-        return
-    risk_frac = loss * 100 / capital
+    floor_frac = floor * 100 / capital
     ret_frac = peak * 100 / capital
-    if risk_frac > cfg["sb_max_risk_pct"] or ret_frac < cfg["sb_min_return_pct"]:
+    if floor_frac < cfg["sb_min_floor_pct"] or ret_frac < cfg["sb_min_return_pct"]:
         return
+
+    # stessa struttura con prezzi prudenziali (vendo al bid, compro all'ask)
+    credit_real = 2 * sell(mid_q) - buy(call_hi) - buy(put_q)
+    shift = credit_real - credit
+    floor_real = floor + shift
+    peak_real = peak + shift
 
     be_low = spot - credit
     be_high = 2 * k_mid - spot + credit
-    be_low = be_low if (floor_low < 0 and k_low <= be_low <= k_mid) else None
-    be_high = be_high if (floor_high < 0 and k_mid <= be_high <= k_high) else None
+    be_low = be_low if (floor < 0 and k_low <= be_low <= k_mid) else None
+    be_high = be_high if (floor < 0 and k_mid <= be_high <= k_high) else None
 
     pop = None
     iv = mid_q["iv"]
@@ -383,26 +383,33 @@ def scan_stock_butterfly(symbol, spot, expiry, dte, calls, puts, cfg, results):
         hi_term = norm_cdf(d2(be_high)) if be_high else 0.0
         pop = lo_term - hi_term
 
+    if floor >= 0 and floor_real < 0:
+        nota = "minimo positivo solo sui prezzi mid: con bid/ask scende sotto zero"
+    elif floor >= 0:
+        nota = "guadagno minimo positivo (anche con bid/ask)"
+    else:
+        nota = ""
+
     results.append({
         "strategia": "Farfalla su azioni", "simbolo": symbol, "scadenza": expiry, "dte": dte,
         "spot": round(spot, 2),
         "put_long": k_low, "call_short_x2": k_mid, "call_long": k_high,
+        "centro_vs_spot": round(k_mid / spot - 1, 4),
         "credito_netto": round(credit, 2),
         "capitale_netto_$": round(capital, 0),
+        "guadagno_min_$": round(floor * 100, 0),
+        "guadagno_min_bid_ask_$": round(floor_real * 100, 0),
+        "rendimento_min": round(floor_frac, 4),
         "profitto_max_$": round(peak * 100, 0),
-        "perdita_max_$": round(loss * 100, 0),
-        "perdita_max_bid_ask_$": round(loss_real * 100, 0),
-        "profitto_max_bid_ask_$": round(profit_real * 100, 0),
-        "rischio_su_capitale": round(risk_frac, 4),
+        "profitto_max_bid_ask_$": round(peak_real * 100, 0),
         "rendimento_max": round(ret_frac, 4),
         "rendimento_annualizzato": round(annualized_return(peak * 100, capital, dte), 3),
-        "rendimento_rischio": round(peak / loss, 2) if loss > 0 else None,
         "breakeven_basso": round(be_low, 2) if be_low else None,
         "breakeven_alto": round(be_high, 2) if be_high else None,
         "pop_approx": round(pop, 3) if pop is not None else None,
         "iv_call_short": round(iv, 3) if iv else None,
         "open_interest_min": min(mid_q["oi"], put_q["oi"], call_hi["oi"]),
-        "nota": "" if loss > 0 else "nessuna perdita sui prezzi mid: verifica le quotazioni (dati ritardati/stantii?)",
+        "nota": nota,
     })
 
 
@@ -499,7 +506,14 @@ def run_scan(cfg):
                 if flags["synthetic"]:
                     scan_synthetic(symbol, spot, expiry, dte, calls, puts, cfg, all_results["Sintetico"])
                 if flags["stock_butterfly"]:
-                    scan_stock_butterfly(symbol, spot, expiry, dte, calls, puts, cfg, all_results["Farfalla su azioni"])
+                    sb_window = max(cfg["strike_window_pct"],
+                                    max(abs(cfg["sb_center_min_pct"]), abs(cfg["sb_center_max_pct"])) + cfg["sb_wing_max_pct"] + 0.02)
+                    if sb_window > cfg["strike_window_pct"]:
+                        calls_sb = build_quotes(chain.calls, spot, dte, "C", cfg, sb_window)
+                        puts_sb = build_quotes(chain.puts, spot, dte, "P", cfg, sb_window)
+                    else:
+                        calls_sb, puts_sb = calls, puts
+                    scan_stock_butterfly(symbol, spot, expiry, dte, calls_sb, puts_sb, cfg, all_results["Farfalla su azioni"])
             time.sleep(cfg["pacing_sleep_sec"])
         except Exception as e:
             st.warning(f"[{symbol}] errore: {e}")
@@ -633,10 +647,10 @@ with st.sidebar.expander("Parametri avanzati per strategia"):
 
     syn_min_deviation_pct = st.number_input("Sintetico — deviazione minima da segnalare (%)", 0.0, 0.20, 0.01, step=0.005, format="%.3f")
 
-    sb_wing_pct = st.slider("Farfalla su azioni — ampiezza ali (% dello spot)", 2, 15, 6) / 100
-    sb_center_offset_pct = st.slider("Farfalla su azioni — centro rispetto allo spot (%)", -5, 5, 0) / 100
-    sb_max_risk_pct = st.slider("Farfalla su azioni — perdita max (% del capitale netto)", 0.0, 5.0, 2.0, step=0.1) / 100
-    sb_min_return_pct = st.slider("Farfalla su azioni — rendimento max minimo (% del capitale netto)", 0.0, 15.0, 2.0, step=0.5) / 100
+    sb_center_min, sb_center_max = st.slider("Farfalla su azioni — centro rispetto allo spot (%)", -30, 30, (-5, 5))
+    sb_wing_min, sb_wing_max = st.slider("Farfalla su azioni — ampiezza ali (% dello spot)", 2, 20, (4, 10))
+    sb_min_floor_pct = st.slider("Farfalla su azioni — guadagno minimo a scadenza (% capitale netto)", -5.0, 10.0, 0.0, step=0.1) / 100
+    sb_min_return_pct = st.slider("Farfalla su azioni — rendimento max minimo (% capitale netto)", 0.0, 20.0, 0.0, step=0.5) / 100
 
 top_n = st.sidebar.slider("Righe massime per tabella", 5, 50, 15)
 pacing_sleep_sec = st.sidebar.slider("Pausa tra un titolo e l'altro (secondi)", 0.0, 3.0, 0.5, step=0.1)
@@ -657,8 +671,9 @@ cfg = {
     "rs_short_delta_min": rs_short_delta_min, "rs_short_delta_max": rs_short_delta_max,
     "box_strike_width_pct": box_strike_width_pct, "box_min_rate_diff": box_min_rate_diff,
     "syn_min_deviation_pct": syn_min_deviation_pct,
-    "sb_wing_pct": sb_wing_pct, "sb_center_offset_pct": sb_center_offset_pct,
-    "sb_max_risk_pct": sb_max_risk_pct, "sb_min_return_pct": sb_min_return_pct,
+    "sb_center_min_pct": sb_center_min / 100, "sb_center_max_pct": sb_center_max / 100,
+    "sb_wing_min_pct": sb_wing_min / 100, "sb_wing_max_pct": sb_wing_max / 100,
+    "sb_min_floor_pct": sb_min_floor_pct, "sb_min_return_pct": sb_min_return_pct,
     "pacing_sleep_sec": pacing_sleep_sec,
 }
 
@@ -717,12 +732,14 @@ else:
     with tabs[7]:
         st.caption(
             "100 azioni + put comprata + 2 call vendute (strike centrale) + call comprata, ali simmetriche. "
-            "Percentuali espresse come frazioni (0.02 = 2%). Importi in $ per 100 azioni. "
+            "Per ogni titolo e scadenza viene mostrata la combinazione con il guadagno minimo piu' alto a scadenza; "
+            "la tabella e' ordinata per rendimento_min (guadagno minimo / capitale netto). "
+            "Percentuali come frazioni (0.02 = 2%), importi in $ per 100 azioni. "
             "Le colonne *_bid_ask_$ usano prezzi prudenziali (vendo al bid, compro all'ask). "
             "Pensata per scadenze lunghe (es. 70-80 giorni): regola lo slider DTE. "
-            "Attenzione al rischio di assegnazione anticipata sulle call vendute ITM, soprattutto prima dei dividendi."
+            "Attenzione all'assegnazione anticipata delle call vendute ITM (soprattutto con centro sotto lo spot o vicino ai dividendi)."
         )
-    render_table(tabs[7], "Farfalla su azioni", "rendimento_annualizzato")
+    render_table(tabs[7], "Farfalla su azioni", "rendimento_min")
 
     with tabs[8]:
         st.subheader("Costruttore manuale di strategia")
