@@ -322,10 +322,30 @@ def scan_synthetic(symbol, spot, expiry, dte, calls, puts, cfg, results):
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_sp500_tickers():
-    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
-    tables = pd.read_html(url)
-    df = tables[0]
-    return df["Symbol"].astype(str).str.replace(".", "-", regex=False).tolist()
+    import io
+    import requests
+
+    def _pulisci(serie):
+        return serie.astype(str).str.strip().str.replace(".", "-", regex=False).tolist()
+
+    # 1) Wikipedia, con User-Agent da browser (senza, risponde 403)
+    try:
+        r = requests.get(
+            "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ScreenerBot/1.0)"},
+            timeout=20,
+        )
+        r.raise_for_status()
+        df = pd.read_html(io.StringIO(r.text))[0]
+        return _pulisci(df["Symbol"])
+    except Exception:
+        pass
+
+    # 2) Fallback: CSV pubblico su GitHub
+    url = ("https://raw.githubusercontent.com/datasets/"
+           "s-and-p-500-companies/main/data/constituents.csv")
+    df = pd.read_csv(url)
+    return _pulisci(df["Symbol"])
 
 
 def build_universe(watchlist, use_basket, basket, max_universe):
